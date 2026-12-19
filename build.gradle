@@ -10,6 +10,7 @@ group = mod_group_id
 
 repositories {
     mavenLocal()
+    maven { url = "https://www.cursemaven.com"; content { includeGroup "curse.maven" } }
     maven { url = "https://maven.creeperhost.net"; content { includeGroup "com.refinedmods.refinedstorage" } }
 }
 
@@ -103,6 +104,8 @@ sourceSets.main.resources { srcDir 'src/generated/resources' }
 
 dependencies {
     compileOnly "org.apiguardian:apiguardian-api:1.1.2"
+    compileOnly "curse.maven:projecte-226410:6611984"
+    if (providers.gradleProperty("withProjectE").isPresent()) runtimeOnly "curse.maven:projecte-226410:6611984"
     implementation "com.refinedmods.refinedstorage:refinedstorage-neoforge:2.0.9"
 }
 

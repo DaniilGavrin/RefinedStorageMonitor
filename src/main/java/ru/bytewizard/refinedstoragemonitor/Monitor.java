@@ -20,6 +20,9 @@ import com.refinedmods.refinedstorage.common.support.resource.ItemResource;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.server.MinecraftServer;
 import java.util.*;
+import com.refinedmods.refinedstorage.api.network.energy.EnergyNetworkComponent;
+import net.neoforged.fml.ModList;
+import org.slf4j.LoggerFactory;
 
 public final class Monitor {
     private static volatile MinecraftServer server;
@@ -27,6 +30,9 @@ public final class Monitor {
     private static final Map<Object,Device> external = new IdentityHashMap<>();
     private static final Map<NetworkNode,Device> devices = new IdentityHashMap<>();
     private static final TreeMap<Integer,Grid> grids = new TreeMap<>();
+    private static final Map<Object,Grid> energy = new IdentityHashMap<>();
+    private static final Map<UUID,Emc> accounts = new HashMap<>();
+    private static boolean projecte, broken;
     private static long since;
     private static int ticks, serial;
     private static boolean running;
@@ -44,12 +50,41 @@ public final class Monitor {
         Metrics total = new Metrics();
         Metrics.History history = new Metrics.History();
 
+        final EnergyNetworkComponent supply;
+        Power power;
+        Emc emc = new Emc();
+
+        Grid(Network n) {
+            supply = n.getComponent(EnergyNetworkComponent.class);
+            power = new Power(supply);
+            energy.put(supply,this);
+        }
+
         void reset() {
+            power = new Power(supply);
+            members.keySet().forEach(c -> power.change(c.getNode(),1));
+            emc = new Emc();
             resources.clear();
             history = new Metrics.History();
             total = new Metrics();
             members.values().forEach(d -> d.meter = new Metrics());
         }
+    }
+
+    static void init() {
+        projecte = ModList.get().isLoaded("projecte");
+        if (projecte) ProjectEBridge.register();
+    }
+
+    private static void disableProjectE(Throwable error) {
+        broken = true;
+        accounts.clear();
+        LoggerFactory.getLogger(Monitor.class).warn("ProjectE metrics unavailable until restart", error);
+    }
+
+    static Emc.Report account(UUID id) {
+        Emc meter = accounts.get(id);
+        return meter == null ? null : meter.report();
     }
 
     static void boot(MinecraftServer s) {
@@ -61,6 +96,10 @@ public final class Monitor {
 
     static void shutdown() {
         server = null;
+        if (projecte) ProjectEBridge.clear();
+        accounts.clear();
+        broken = false;
+        energy.clear();
         roots.clear();
         devices.clear();
         external.clear();
@@ -69,6 +108,8 @@ public final class Monitor {
     }
 
     static void reset() {
+        accounts.clear();
+        if (projecte) ProjectEBridge.clear();
         grids.values().forEach(Grid::reset);
         since = System.nanoTime();
         ticks = 0;
@@ -78,6 +119,8 @@ public final class Monitor {
         if (running == on) return;
         if (!on && ticks > 0) finish(System.nanoTime());
         running = on;
+        accounts.values().forEach(a -> a.observe(null));
+        grids.values().forEach(g -> g.power.pause());
         since = System.nanoTime();
         ticks = 0;
     }
@@ -90,11 +133,14 @@ public final class Monitor {
     public static void attach(Network n, NetworkNodeContainer container) {
         if (!serverThread()) return;
         Grid grid = roots.computeIfAbsent(n.getComponent(StorageNetworkComponent.class), k -> {
-            Grid g = new Grid();
+            Grid g = new Grid(n);
             grids.put(g.id,g);
             return g;
         });
-        Device d = grid.members.computeIfAbsent(container, Device::new);
+        Device d = grid.members.computeIfAbsent(container,c -> {
+            grid.power.change(c.getNode(),1);
+            return new Device(c);
+        });
         devices.put(container.getNode(), d);
         if (container.getNode() instanceof ExternalStorageNetworkNode e) external.put(e.getStorage(),d);
     }
@@ -110,7 +156,7 @@ public final class Monitor {
         Grid g = roots.get(n.getComponent(StorageNetworkComponent.class));
         if (g == null) return;
         Device d = g.members.remove(container);
-        if (d != null) unindex(d);
+        if (d != null) { unindex(d); g.power.change(container.getNode(),-1); }
         if (g.members.isEmpty()) forget(n);
     }
 
@@ -119,7 +165,14 @@ public final class Monitor {
         Grid g = roots.remove(n.getComponent(StorageNetworkComponent.class));
         if (g == null) return;
         g.members.values().forEach(Monitor::unindex);
+        energy.remove(g.supply);
         grids.remove(g.id);
+    }
+
+    public static void power(Object supply, long requested, long extracted) {
+        if (!serverThread() || !running) return;
+        Grid grid = energy.get(supply);
+        if (grid != null) grid.power.record(requested,extracted);
     }
 
     public static long start(Action action) {
@@ -136,6 +189,13 @@ public final class Monitor {
         if (key instanceof ItemResource item) id = BuiltInRegistries.ITEM.getKey(item.item()).toString();
         else if (key instanceof FluidResource f) id = "mB " + BuiltInRegistries.FLUID.getKey(f.fluid());
         else return;
+        if (projecte && !broken && moved > 0 && key instanceof ItemResource item) {
+            try {
+                g.emc.item(id,ProjectEBridge.value(item),moved,input);
+            } catch (RuntimeException | LinkageError | ServiceConfigurationError e) {
+                disableProjectE(e);
+            }
+        }
         g.total.record(input,fluid,requested,moved,duration);
         if (actor instanceof NetworkNodeActor a) {
             Device d = devices.get(a.networkNode());
@@ -176,6 +236,19 @@ public final class Monitor {
 
     static void tick() {
         if (!running || server == null) return;
+        if (projecte && !broken) {
+            try {
+                var players = server.getPlayerList();
+                accounts.keySet().removeIf(id -> players.getPlayer(id) == null);
+                for (var player : players.getPlayers()) {
+                    var balance = ProjectEBridge.balance(player);
+                    if (balance == null) accounts.remove(player.getUUID());
+                    else accounts.computeIfAbsent(player.getUUID(),id -> new Emc()).observe(balance);
+                }
+            } catch (RuntimeException | LinkageError | ServiceConfigurationError e) {
+                disableProjectE(e);
+            }
+        }
         ticks++;
         long now = System.nanoTime();
         if (now - since >= 1_000_000_000L) finish(now);
@@ -184,7 +257,10 @@ public final class Monitor {
     private static void finish(long now) {
         long elapsed = now - since;
         double mspt = server.getAverageTickTimeNanos() / 1e6;
+        accounts.values().forEach(a -> a.finish(elapsed));
         for (Grid g : grids.values()) {
+            g.power.finish(ticks);
+            if (projecte && !broken) g.emc.finish(elapsed);
             g.history.push(g.total.finish(elapsed,ticks,mspt));
             for (Metrics m : g.resources.values()) m.finish(elapsed,ticks,mspt);
             for (Device d : g.members.values()) d.meter.finish(elapsed,ticks,mspt);
@@ -227,11 +303,13 @@ public final class Monitor {
         Grid g = grids.get(selected);
         if (g == null) g = grids.values().stream().max(Comparator.comparingInt(v -> v.members.size())).orElse(null);
         List<Integer> ids = List.copyOf(grids.keySet());
+        String problem = !projecte ? "ProjectE не установлен" : broken ? "Ошибка API ProjectE · см. лог сервера" : "";
         if (g == null) return new Snapshot(0,ids,running,0,0,0,List.of(),List.of(),List.of(),
-                List.of("Нет загруженных сетей RS. Подойди к контроллеру."),List.of());
+                List.of("Нет загруженных сетей RS. Подойди к контроллеру."),List.of(),null,null,problem);
         List<Snapshot.Row> rows = new ArrayList<>(), resources = new ArrayList<>();
         List<String> alerts = new ArrayList<>();
         Map<Snapshot.Row,InWorldNetworkNodeContainer> worlds = new IdentityHashMap<>();
+        var census = new Power.Census();
         long used = 0, capacity = 0;
         for (Device d : g.members.values()) {
             if (d.container.getNode() instanceof StorageNetworkNode store) {
@@ -239,6 +317,9 @@ public final class Monitor {
                 capacity += store.getCapacity();
             }
             Snapshot.Row row = describe(d);
+            String type = d.container instanceof InWorldNetworkNodeContainer w && !w.isRemoved()
+                    ? BuiltInRegistries.BLOCK.getKey(w.getBlockState().getBlock()).toString() : row.name();
+            census.add(type,d.container.getNode(),row.active());
             rows.add(row);
             if (d.container instanceof InWorldNetworkNodeContainer w && !w.isRemoved()) worlds.put(row,w);
             var s = row.data();
@@ -266,9 +347,15 @@ public final class Monitor {
         if (g.total.last().mspt()>50) alerts.addFirst("MSPT выше 50 мс · сервер не выдерживает 20 TPS");
         if (capacity>0 && used >= capacity*0.95) alerts.addFirst("Внутренние накопители заполнены на 95% и более");
         if (rows.size()>1024) alerts.addFirst("Показаны первые 1024 узла по активности");
+        var power = g.power.report(census);
+        if (power.required() && !power.status().equals("Питание есть") && !power.status().equals("Замер…"))
+            alerts.addFirst(power.status());
+        if (power.required() && power.capacity()>0 && power.demand()>power.capacity())
+            alerts.addFirst("Запрос всех узлов за тик выше ёмкости буфера");
         return new Snapshot(g.id,ids,running,rows.size(),used,capacity,g.history.copy(),
                 List.copyOf(rows.subList(0,Math.min(rows.size(),1024))),resources,
                 List.copyOf(alerts.subList(0,Math.min(128,alerts.size()))),
-                Topology.links(rows.subList(0,Math.min(rows.size(),1024)),worlds));
+                Topology.links(rows.subList(0,Math.min(rows.size(),1024)),worlds),
+                power, problem.isEmpty() ? g.emc.report() : null, problem);
     }
 }

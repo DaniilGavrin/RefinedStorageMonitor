@@ -1,6 +1,9 @@
 package ru.bytewizard.refinedstoragemonitor;
 
 import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.item.ItemStack;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import net.neoforged.neoforge.network.PacketDistributor;
@@ -12,7 +15,7 @@ import java.util.function.ToDoubleFunction;
 final class Dashboard extends Screen {
     private static final int PANEL=0xff121c29, SURFACE=0xff1a2737, HOVER=0xff263a50,
             IN=0xff64e6bb, OUT=0xff87baff, TEXT=0xfff1f6fc, FAINT=0xffa3b6cd, WARN=0xffffbd74;
-    private static final String[] TABS={"Обзор","Узлы","Ресурсы","Сигналы","Графики","Карта"};
+    private static final String[] TABS={"Обзор","Узлы","Ресурсы","Сигналы","Графики","Карта","EMC","Сеть"};
     private record Hit(int x,int y,int w,int h,Runnable click) {}
     private final List<Hit> hits = new ArrayList<>();
     private Snapshot view;
@@ -28,16 +31,23 @@ final class Dashboard extends Screen {
     private boolean lastFluids;
     private int lastTab;
 
-    Dashboard(Snapshot s) {
+    private Emc.Report account, latestAccount;
+    private boolean personal, journal, ranking;
+    private static final int NET = 0xffffce7b;
+
+    Dashboard(Snapshot s, Emc.Report personalData) {
         super(Component.literal("Refined Storage Monitor"));
         latest=view=s;
+        account=latestAccount=personalData;
     }
 
-    void update(Snapshot s) {
+    void update(Snapshot s, Emc.Report personalData) {
+        latestAccount=personalData;
         latest=s;
         if (frozen) return;
         if (view.id()!=s.id()) clearSelection();
         view=s;
+        account=personalData;
         if (detail!=null) {
             var old=detail;
             detail=rows().stream().filter(r -> same(r,old)).findFirst().orElse(null);
@@ -66,6 +76,9 @@ final class Dashboard extends Screen {
     }
 
     private static String num(double n) {
+        if (n<0) return "-"+num(-n);
+        if (n>=1e15) return String.format(Locale.ROOT,"%.1e",n);
+        if (n>=1e12) return decimal(n/1e12)+"T";
         if (n>=1e9) return decimal(n/1e9)+"G";
         if (n>=1e6) return decimal(n/1e6)+"M";
         if (n>=1e4) return decimal(n/1e3)+"k";
@@ -118,18 +131,25 @@ final class Dashboard extends Screen {
         write(g,"Сеть "+view.id(),right-161,y+5,TEXT,52);
         button(g,">",right-109,y,17,false,()->select(1));
         button(g,frozen?"Далее":view.running()?"Пауза":"Стоп",right-88,y,66,frozen,()->{
-            frozen=!frozen; if (!frozen) update(latest);
+            frozen=!frozen; if (!frozen) update(latest,latestAccount);
         });
         if (inside(right-88,y,66,17)) tip("Пауза экрана · сбор на сервере продолжается","Управление сбором: /rsmonitor start или stop");
         button(g,"×",right-18,y,18,false,this::onClose);
         y+=23;
+        int spare=bw+2;
+        for (String name:TABS) spare-=font.width(name);
+        boolean wrap=spare<9*TABS.length;
+        int offset=0;
         for (int i=0;i<TABS.length;i++) {
-            int idx=i, start=x+i*bw/6;
-            button(g,TABS[i],start,y,x+(i+1)*bw/6-start-2,tab==i,()->change(idx));
+            if (wrap && i==4) { y+=19; offset=0; }
+            int idx=i;
+            int size=wrap ? (bw+2)/4 : font.width(TABS[i]) + spare*(i+1)/TABS.length-spare*i/TABS.length;
+            button(g,TABS[i],x+offset,y,size-2,tab==i,()->change(idx));
+            offset+=size;
         }
         y+=23;
         int body=top+h-23-y;
-        if (view.id()==0) {
+        if (view.id()==0 && tab!=6) {
             box(g,x,y,bw,body,PANEL);
             write(g,"Нет загруженных сетей Refined Storage",x+10,y+12,TEXT,bw-20);
             write(g,"Подойди к подключённому контроллеру.",x+10,y+30,FAINT,bw-20);
@@ -139,6 +159,8 @@ final class Dashboard extends Screen {
             case 3 -> alerts(g,x,y,bw,body);
             case 4 -> charts(g,x,y,bw,body);
             case 5 -> map(g,x,y,bw,body);
+            case 6 -> emc(g,x,y,bw,body);
+            case 7 -> network(g,x,y,bw,body);
         }
         var s=view.latest();
         String status=!view.running()?"Сбор выключен":frozen?"Кадр закреплён":view.history().isEmpty()?"Замер…":"Сбор включён";
@@ -146,6 +168,144 @@ final class Dashboard extends Screen {
         String health=num(s.tps())+" TPS   "+num(s.mspt())+" ms   "+view.nodes()+" узл.   "+view.alerts().size()+" сигн.";
         write(g,health,Math.max(x+96,right-font.width(health)),top+h-15,FAINT,bw-96);
         if (tooltip!=null) g.renderComponentTooltip(font,tooltip,mx,my);
+    }
+
+    private static String signed(double value) { return (value>0?"+":"")+num(value); }
+    private static String fe(long value) { return value==Long.MAX_VALUE?"∞":num(value); }
+
+    private int cardHeight() { return h<280 && tab>=6 ? 26 : 38; }
+
+    private void emc(GuiGraphics g,int x,int y,int b,int height) {
+        if (!view.emcIssue().isEmpty()) {
+            box(g,x,y,b,height,PANEL);
+            write(g,view.emcIssue(),x+9,y+10,WARN,b-18);
+            write(g,"Для расчёта EMC нужен ProjectE на сервере.",x+9,y+26,FAINT,b-18);
+            return;
+        }
+        int third=b/3;
+        button(g,"Предметы RS",x,y,third-2,!personal&&!ranking,()->{personal=ranking=false;scroll=0;});
+        button(g,"Мой EMC",x+third,y,third-2,personal,()->{personal=true;ranking=false;scroll=0;});
+        button(g,"Топ ресурсов",x+2*third,y,b-2*third,ranking,()->{ranking=true;personal=false;scroll=0;});
+        if(inside(x,y,third,17)) tip("Стоимость перемещённых предметов","Цены ProjectE на момент операции");
+        if(inside(x+third,y,third,17)) tip("Изменения личного счёта за тик","Учитываются все источники, включая другие сети");
+        y+=20; height-=20;
+        var report=personal?account:view.emc();
+        if(report==null) {
+            write(g,personal?"Личный счёт недоступен":"Выбери загруженную сеть RS",x+6,y+9,FAINT,b-12);
+            return;
+        }
+        if(ranking) {
+            var list=report.sources();
+            write(g,"За сессию",x+6,y+4,FAINT,b/2-6);
+            write(g,"Вход EMC",x+b/2,y+4,IN,b/4);
+            write(g,"Выход EMC",x+b*3/4,y+4,OUT,b/4);
+            int visible=(height-36)/18;
+            maxScroll=Math.max(0,list.size()-visible);
+            scroll=Math.min(maxScroll,scroll);
+            if(list.isEmpty()) write(g,"Нет предметов с ценой EMC",x+6,y+24,FAINT,b-12);
+            for(int i=0;i<visible && scroll+i<list.size();i++) {
+                var source=list.get(scroll+i);
+                int yy=y+17+i*18;
+                box(g,x,yy,b-5,16,PANEL);
+                write(g,label(source.name()),x+6,yy+4,TEXT,b/2-12);
+                write(g,num(source.in().doubleValue()),x+b/2,yy+4,IN,b/4-5);
+                write(g,num(source.out().doubleValue()),x+b*3/4,yy+4,OUT,b/4-6);
+                if(inside(x,yy,b,16)) tip(source.name(),"Вход  "+source.in(),"Выход  "+source.out());
+            }
+            rail(g,x+b-2,y+17,visible*18,visible);
+            write(g,"Без цены EMC, шт.   "+report.unpriced(),x+5,y+height-13,FAINT,b-10);
+            return;
+        }
+        var p=report.latest();
+        int col=(b-8)/3;
+        card(g,x,y,col,"Вход / с",num(p.rate(p.in())),IN);
+        card(g,x+col+4,y,col,"Выход / с",num(p.rate(p.out())),OUT);
+        card(g,x+2*col+8,y,b-2*col-8,"Баланс / с",signed(p.rate(p.balance())),NET);
+        if(inside(x,y,b,cardHeight())) tip("EMC за интервал","Вход  "+p.in(),"Выход  "+p.out(),"Баланс  "+p.balance());
+        series(g,x,y+cardHeight()+3,b,height-cardHeight()-26,personal?"Личный EMC / с":"EMC предметов / с",
+                report.history(),s->s.rate(s.in()),s->s.rate(s.out()),s->s.rate(s.balance()));
+        int bottom=y+height-20;
+        box(g,x,bottom,b,20,SURFACE);
+        var all=report.session();
+        double rate=all.rate(all.balance());
+        write(g,"Итог  "+signed(all.balance().doubleValue()),x+5,bottom+6,TEXT,third-6);
+        write(g,"Час  "+signed(rate*3600),x+third+4,bottom+6,FAINT,third-5);
+        write(g,"Сутки  "+signed(rate*86400),x+2*third+3,bottom+6,FAINT,third-4);
+        if(inside(x,bottom,b,20)) tip("Сессия · завершённые замеры","Вход  "+all.in(),"Выход  "+all.out(),
+                "Баланс  "+all.balance(),"Прогноз по средней скорости за сессию");
+    }
+
+    private void network(GuiGraphics g,int x,int y,int b,int height) {
+        var p=view.power();
+        if(p==null) { write(g,"Нет данных · см. сигналы",x+6,y+9,WARN,b-12); return; }
+        int col=(b-8)/3;
+        card(g,x,y,col,"Узлы",Integer.toString(view.nodes()),TEXT);
+        card(g,x+col+4,y,col,"Запрос FE/t",fe(p.demand()),OUT);
+        card(g,x+2*col+8,y,b-2*col-8,"Расход FE/t",num(p.used()),IN);
+        if(inside(x,y,b,cardHeight())) tip("Контроллеры  "+p.controllers(),"Запрос всех узлов  "+p.demand()+" FE/t",
+                "Выдано сетью  "+decimal(p.used())+" FE/t",
+                p.incoming()==null?"Приток неизвестен":"Расчётный приток  "+decimal(p.incoming())+" FE/t",
+                p.incoming()==null?"":"Баланс  "+signed(p.incoming()-p.used())+" FE/t");
+        y+=cardHeight()+3; height-=cardHeight()+3;
+        box(g,x,y,b,21,SURFACE);
+        write(g,"Буфер   "+fe(p.stored())+" / "+fe(p.capacity())+" FE",x+6,y+6,TEXT,b*2/3-9);
+        int start=x+b*2/3,end=x+b-7;
+        g.fill(start,y+8,end,y+13,HOVER);
+        if(p.capacity()>0) {
+            double fill=Math.clamp((double)p.stored()/p.capacity(),0,1);
+            g.fill(start,y+8,start+(int)((end-start)*fill),y+13,fill<0.15?WARN:IN);
+        }
+        if(inside(x,y,b,21)) tip("Доступный буфер сети",p.stored()+" / "+p.capacity()+" FE",
+                p.required()?"Питание требуется":"Расход энергии отключён в RS");
+        y+=24; height-=24;
+        button(g,journal?"Устройства":"Журнал",x+b-80,y,80,journal,()->{journal=!journal;scroll=0;});
+        String message=p.status()+"   ·   "+p.controllers()+" контр.";
+        write(g,message,x+4,y+5,p.required()&&!p.status().equals("Питание есть")?WARN:IN,b-89);
+        if(inside(x,y,b-82,17)) tip(message,"Состояние питания на последнем замере");
+        y+=20; height-=20;
+        int a=x+b*49/100,c=x+b*65/100,d=x+b*81/100;
+        if(!journal) {
+            write(g,"Тип устройства",x+5,y+3,FAINT,a-x-7);
+            write(g,"Всего",a,y+3,TEXT,c-a-2);
+            write(g,"Акт.",c,y+3,IN,d-c-2);
+            write(g,"FE/t",d,y+3,OUT,x+b-d-4);
+            y+=15; height-=15;
+        }
+        int size=journal?p.events().size():p.groups().size();
+        int visible=Math.max(1,height/17);
+        maxScroll=Math.max(0,size-visible);
+        scroll=Math.min(scroll,maxScroll);
+        if(size==0) write(g,"Ожидание замера",x+5,y+4,FAINT,b-10);
+        for(int i=0;i<visible && i+scroll<size;i++) {
+            int yy=y+i*17;
+            boolean over=inside(x,yy,b-4,16);
+            box(g,x,yy,b-4,16,over?HOVER:PANEL);
+            if(journal) {
+                String event=p.events().get(i+scroll);
+                write(g,event,x+5,yy+4,TEXT,b-13);
+                if(over) tip("Номер замера и событие",event);
+            } else {
+                var group=p.groups().get(i+scroll);
+                String id=group.id();
+                String name=id.startsWith("refinedstorage:")?label(id.substring("refinedstorage:".length())):label(id);
+                ResourceLocation key=ResourceLocation.tryParse(id);
+                int pad=5;
+                if (key!=null && id.contains(":")) {
+                    var block=BuiltInRegistries.BLOCK.getOptional(key).orElse(null);
+                    if (block!=null) {
+                        name=block.getName().getString();
+                        ItemStack icon=block.asItem().getDefaultInstance();
+                        if (!icon.isEmpty()) { g.renderFakeItem(icon,x+3,yy); pad=23; }
+                    }
+                }
+                write(g,name,x+pad,yy+4,TEXT,a-x-pad-4);
+                write(g,Integer.toString(group.count()),a,yy+4,TEXT,c-a-2);
+                write(g,Integer.toString(group.active()),c,yy+4,group.active()==group.count()?IN:WARN,d-c-2);
+                write(g,fe(group.demand()),d,yy+4,OUT,x+b-d-6);
+                if(over) tip(name,id,"Активны  "+group.active()+" / "+group.count(),"Запрос группы  "+group.demand()+" FE/t");
+            }
+        }
+        rail(g,x+b-2,y,visible*17,visible);
     }
 
     private void overview(GuiGraphics g,int x,int y,int b,int height) {
@@ -167,7 +327,12 @@ final class Dashboard extends Screen {
     }
 
     private void card(GuiGraphics g,int x,int y,int width,String label,String value,int color) {
-        box(g,x,y,width,38,PANEL);
+        box(g,x,y,width,cardHeight(),PANEL);
+        if (cardHeight()==26) {
+            write(g,label,x+6,y+3,FAINT,width-10);
+            write(g,value,x+6,y+15,color,width-10);
+            return;
+        }
         write(g,label,x+7,y+6,FAINT,width-12);
         g.pose().pushPose();
         g.pose().translate(x+7,y+19,0);
@@ -193,49 +358,64 @@ final class Dashboard extends Screen {
 
     private void chart(GuiGraphics g,int x,int y,int b,int height,String title,
                        ToDoubleFunction<Metrics.Sample> a,ToDoubleFunction<Metrics.Sample> c) {
+        series(g,x,y,b,height,title,view.history(),a,c,null);
+    }
+
+    private <T> void series(GuiGraphics g,int x,int y,int b,int height,String title,List<T> data,
+                            ToDoubleFunction<T> a,ToDoubleFunction<T> c,ToDoubleFunction<T> balance) {
         box(g,x,y,b,height,PANEL);
-        write(g,title,x+8,y+7,TEXT,b-102);
+        write(g,title,x+8,y+7,TEXT,b-157);
+        if (balance!=null) write(g,"Баланс",x+b-142,y+7,NET,50);
         if (c!=null) {
             write(g,"Вход",x+b-89,y+7,IN,36);
             write(g,"Выход",x+b-49,y+7,OUT,43);
         }
-        var data=view.history();
+
         if (data.isEmpty()) { write(g,"Собираем данные…",x+8,y+25,FAINT,b-16); return; }
-        double max=1;
-        for (var s:data) max=Math.max(max,Math.max(a.applyAsDouble(s),c==null?0:c.applyAsDouble(s)));
-        int l=x+38,r=x+b-10,base=y+height-14,ph=height-37;
+        double max=1,min=0;
+        for (var s:data) {
+            max=Math.max(max,Math.max(a.applyAsDouble(s),c==null?0:c.applyAsDouble(s)));
+            if (balance!=null) min=Math.min(min,balance.applyAsDouble(s));
+        }
+        boolean compact=height<90;
+        int l=x+49,r=x+b-10,base=y+height-(compact?7:14),ph=base-y-23;
         if (ph<6) return;
         for(int i=0;i<3;i++) {
             int gy=base-i*ph/2;
             g.hLine(l,r,gy,HOVER);
-            write(g,num(max*i/2),x+6,gy-4,FAINT,30);
+            write(g,num(min+(max-min)*i/2),x+5,gy-4,FAINT,42);
         }
+        if(min<0) g.hLine(l,r,base-(int)(-min/(max-min)*ph),0xff55728a);
         int count=data.size();
-        int previous=0,ya=0,yc=0;
-        for(int i=0;i<count;i++) {
-            var s=data.get(i);
-            int px=r-(count-1-i)*(r-l)/119;
-            int na=base-(int)(a.applyAsDouble(s)/max*ph);
-            int nc=base-(int)((c==null?0:c.applyAsDouble(s))/max*ph);
-            if(i>0) {
-                line(g,previous,ya,px,na,IN);
-                if(c!=null) line(g,previous,yc,px,nc,OUT);
-            }
-            previous=px; ya=na; yc=nc;
+        plot(g,data,l,r,base,ph,min,max,a,IN);
+        if(c!=null) plot(g,data,l,r,base,ph,min,max,c,OUT);
+        if(balance!=null) plot(g,data,l,r,base,ph,min,max,balance,NET);
+        if (!compact) {
+            write(g,"120 замеров",l,base+4,FAINT,95);
+            write(g,"сейчас",r-35,base+4,FAINT,40);
         }
-        g.fill(r-1,ya-1,r+2,ya+2,IN);
-        if(c!=null) g.fill(r-1,yc-1,r+2,yc+2,OUT);
-        write(g,"120 замеров",l,base+4,FAINT,95);
-        write(g,"сейчас",r-35,base+4,FAINT,40);
         if (inside(l,y+18,r-l+1,ph+7)) {
             int ago=Math.round((r-mx)*119f/(r-l));
             if (ago<count) {
                 var s=data.get(count-1-ago);
                 g.vLine(mx,base-ph,base,FAINT);
                 tip(title,(c==null?"Значение  ":"Вход  ")+num(a.applyAsDouble(s)),c==null?"":"Выход  "+num(c.applyAsDouble(s)),
-                        "Тиков в замере  "+s.ticks());
+                        balance==null?"":"Баланс  "+num(balance.applyAsDouble(s)),
+                        s instanceof Metrics.Sample sample?"Тиков в замере  "+sample.ticks():"");
             }
         }
+    }
+
+    private static <T> void plot(GuiGraphics g,List<T> data,int l,int r,int base,int ph,double min,double max,
+                                 ToDoubleFunction<T> value,int color) {
+        int prevX=0,prevY=0;
+        for (int i=0;i<data.size();i++) {
+            int px=r-(data.size()-1-i)*(r-l)/119;
+            int py=base-(int)((value.applyAsDouble(data.get(i))-min)/(max-min)*ph);
+            if(i>0) line(g,prevX,prevY,px,py,color);
+            prevX=px; prevY=py;
+        }
+        g.fill(r-1,prevY-1,r+2,prevY+2,color);
     }
 
     private static void line(GuiGraphics g,int x,int y,int u,int v,int color) {
@@ -415,7 +595,7 @@ final class Dashboard extends Screen {
             if(key==256 || key==257) filter=false;
             return true;
         }
-        if(key==262 || key==263) { change(Math.floorMod(tab+(key==262?1:-1),6)); return true; }
+        if(key==262 || key==263) { change(Math.floorMod(tab+(key==262?1:-1),TABS.length)); return true; }
         return super.keyPressed(key,scan,mods);
     }
 }

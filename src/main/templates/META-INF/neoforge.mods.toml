@@ -84,3 +84,10 @@ type = "required"
 versionRange = "[2.0.9,2.1)"
 ordering = "AFTER"
 side = "BOTH"
+
+[[dependencies."${mod_id}"]]
+modId = "projecte"
+type = "optional"
+versionRange = "[1.0,)"
+ordering = "AFTER"
+side = "BOTH"

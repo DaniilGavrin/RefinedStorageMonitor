@@ -15,8 +15,10 @@ public final class ClientSetup {
             Minecraft mc = Minecraft.getInstance();
             if (!f.open() && !(mc.screen instanceof Dashboard)) return;
             Snapshot s = RefinedStorageMonitor.JSON.fromJson(new String(f.data(),StandardCharsets.UTF_8),Snapshot.class);
-            if (mc.screen instanceof Dashboard d) d.update(s);
-            else if (f.open() && mc.player!=null) mc.setScreen(new Dashboard(s));
+            var personal = f.personal().length == 0 ? null : RefinedStorageMonitor.JSON.fromJson(
+                    new String(f.personal(),StandardCharsets.UTF_8),Emc.Report.class);
+            if (mc.screen instanceof Dashboard d) d.update(s,personal);
+            else if (f.open() && mc.player!=null) mc.setScreen(new Dashboard(s,personal));
         };
     }
 }

@@ -25,6 +25,7 @@ public final class RefinedStorageMonitor {
     private static final Map<UUID,Integer> viewers = new HashMap<>();
 
     public RefinedStorageMonitor(IEventBus bus) {
+        Monitor.init();
         bus.addListener(Wire::register);
         var events = NeoForge.EVENT_BUS;
         events.addListener((ServerAboutToStartEvent e) -> Monitor.boot(e.getServer()));
@@ -47,10 +48,17 @@ public final class RefinedStorageMonitor {
         if (bytes.length > Wire.LIMIT) {
             snapshot = new Snapshot(snapshot.id(),List.of(snapshot.id()),snapshot.running(),snapshot.nodes(),
                     snapshot.used(),snapshot.capacity(),snapshot.history(),List.of(),List.of(),
-                    List.of("Снимок слишком большой. Используй /rsmonitor export"),List.of());
+                    List.of("Снимок слишком большой. Используй /rsmonitor export"),List.of(),
+                    snapshot.power(),snapshot.emc(),snapshot.emcIssue());
             bytes = JSON.toJson(snapshot).getBytes(StandardCharsets.UTF_8);
         }
-        return new Wire.Frame(open, bytes);
+        if (bytes.length > Wire.LIMIT) {
+            var minimal = new Snapshot(snapshot.id(),snapshot.networks().subList(0,Math.min(1024,snapshot.networks().size())),
+                    snapshot.running(),snapshot.nodes(),snapshot.used(),snapshot.capacity(),List.of(),List.of(),List.of(),
+                    snapshot.alerts(),List.of(),null,null,"Снимок слишком большой · используй /rsmonitor export");
+            bytes = JSON.toJson(minimal).getBytes(StandardCharsets.UTF_8);
+        }
+        return new Wire.Frame(open,bytes,new byte[0]);
     }
 
     static void select(ServerPlayer p, int id) {
@@ -71,7 +79,7 @@ public final class RefinedStorageMonitor {
             var p = e.getServer().getPlayerList().getPlayer(entry.getKey());
             if (p == null || !allowed(p.createCommandSourceStack())) return true;
             var frame = cache.computeIfAbsent(entry.getValue(),id -> frame(Monitor.snapshot(id),false));
-            PacketDistributor.sendToPlayer(p,frame);
+            PacketDistributor.sendToPlayer(p,frame.forViewer(p));
             return false;
         });
     }
@@ -87,7 +95,7 @@ public final class RefinedStorageMonitor {
                     ServerPlayer p = ctx.getSource().getPlayerOrException();
                     Snapshot s = Monitor.snapshot(0);
                     viewers.put(p.getUUID(),s.id());
-                    PacketDistributor.sendToPlayer(p,frame(s,true));
+                    PacketDistributor.sendToPlayer(p,frame(s,true).forViewer(p));
                     return 1;
                 });
         for (String action : List.of("start","stop","reset","status","export","display")) {
