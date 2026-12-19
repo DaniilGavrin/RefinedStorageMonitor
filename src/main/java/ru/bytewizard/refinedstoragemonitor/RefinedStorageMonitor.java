@@ -1,120 +1,140 @@
 package ru.bytewizard.refinedstoragemonitor;
 
-import com.mojang.logging.LogUtils;
-import net.minecraft.client.Minecraft;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.core.registries.Registries;
+import com.google.gson.Gson;
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import net.minecraft.commands.CommandSourceStack;
+import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
-import net.minecraft.world.food.FoodProperties;
-import net.minecraft.world.item.BlockItem;
-import net.minecraft.world.item.CreativeModeTab;
-import net.minecraft.world.item.CreativeModeTabs;
-import net.minecraft.world.item.Item;
-import net.minecraft.world.level.block.Block;
-import net.minecraft.world.level.block.Blocks;
-import net.minecraft.world.level.block.state.BlockBehaviour;
-import net.minecraft.world.level.material.MapColor;
-import net.neoforged.api.distmarker.Dist;
+import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.bus.api.IEventBus;
-import net.neoforged.bus.api.SubscribeEvent;
-import net.neoforged.fml.ModContainer;
-import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.fml.common.Mod;
-import net.neoforged.fml.config.ModConfig;
-import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
-import net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.neoforged.neoforge.common.NeoForge;
-import net.neoforged.neoforge.event.BuildCreativeModeTabContentsEvent;
-import net.neoforged.neoforge.event.server.ServerStartingEvent;
-import net.neoforged.neoforge.registries.DeferredBlock;
-import net.neoforged.neoforge.registries.DeferredHolder;
-import net.neoforged.neoforge.registries.DeferredItem;
-import net.neoforged.neoforge.registries.DeferredRegister;
-import org.slf4j.Logger;
+import net.neoforged.neoforge.event.RegisterCommandsEvent;
+import net.neoforged.neoforge.event.server.ServerAboutToStartEvent;
+import net.neoforged.neoforge.event.server.ServerStoppedEvent;
+import net.neoforged.neoforge.event.tick.ServerTickEvent;
+import net.neoforged.neoforge.network.PacketDistributor;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
 
-// The value here should match an entry in the META-INF/neoforge.mods.toml file
 @Mod(RefinedStorageMonitor.MODID)
-public class RefinedStorageMonitor {
-    // Define mod id in a common place for everything to reference
+public final class RefinedStorageMonitor {
     public static final String MODID = "refinedstoragemonitor";
-    // Directly reference a slf4j logger
-    private static final Logger LOGGER = LogUtils.getLogger();
-    // Create a Deferred Register to hold Blocks which will all be registered under the "refinedstoragemonitor" namespace
-    public static final DeferredRegister.Blocks BLOCKS = DeferredRegister.createBlocks(MODID);
-    // Create a Deferred Register to hold Items which will all be registered under the "refinedstoragemonitor" namespace
-    public static final DeferredRegister.Items ITEMS = DeferredRegister.createItems(MODID);
-    // Create a Deferred Register to hold CreativeModeTabs which will all be registered under the "refinedstoragemonitor" namespace
-    public static final DeferredRegister<CreativeModeTab> CREATIVE_MODE_TABS = DeferredRegister.create(Registries.CREATIVE_MODE_TAB, MODID);
+    static final Gson JSON = new Gson();
+    private static int liveDisplay;
+    private static final Map<UUID,Integer> viewers = new HashMap<>();
 
-    // Creates a new Block with the id "refinedstoragemonitor:example_block", combining the namespace and path
-    public static final DeferredBlock<Block> EXAMPLE_BLOCK = BLOCKS.registerSimpleBlock("example_block", BlockBehaviour.Properties.of().mapColor(MapColor.STONE));
-    // Creates a new BlockItem with the id "refinedstoragemonitor:example_block", combining the namespace and path
-    public static final DeferredItem<BlockItem> EXAMPLE_BLOCK_ITEM = ITEMS.registerSimpleBlockItem("example_block", EXAMPLE_BLOCK);
-
-    // Creates a new food item with the id "refinedstoragemonitor:example_id", nutrition 1 and saturation 2
-    public static final DeferredItem<Item> EXAMPLE_ITEM = ITEMS.registerSimpleItem("example_item", new Item.Properties().food(new FoodProperties.Builder().alwaysEdible().nutrition(1).saturationModifier(2f).build()));
-
-    // Creates a creative tab with the id "refinedstoragemonitor:example_tab" for the example item, that is placed after the combat tab
-    public static final DeferredHolder<CreativeModeTab, CreativeModeTab> EXAMPLE_TAB = CREATIVE_MODE_TABS.register("example_tab", () -> CreativeModeTab.builder().title(Component.translatable("itemGroup.refinedstoragemonitor")).withTabsBefore(CreativeModeTabs.COMBAT).icon(() -> EXAMPLE_ITEM.get().getDefaultInstance()).displayItems((parameters, output) -> {
-        output.accept(EXAMPLE_ITEM.get()); // Add the example item to the tab. For your own tabs, this method is preferred over the event
-    }).build());
-
-    // The constructor for the mod class is the first code that is run when your mod is loaded.
-    // FML will recognize some parameter types like IEventBus or ModContainer and pass them in automatically.
-    public RefinedStorageMonitor(IEventBus modEventBus, ModContainer modContainer) {
-        // Register the commonSetup method for modloading
-        modEventBus.addListener(this::commonSetup);
-
-        // Register the Deferred Register to the mod event bus so blocks get registered
-        BLOCKS.register(modEventBus);
-        // Register the Deferred Register to the mod event bus so items get registered
-        ITEMS.register(modEventBus);
-        // Register the Deferred Register to the mod event bus so tabs get registered
-        CREATIVE_MODE_TABS.register(modEventBus);
-
-        // Register ourselves for server and other game events we are interested in.
-        // Note that this is necessary if and only if we want *this* class (RefinedStorageMonitor) to respond directly to events.
-        // Do not add this line if there are no @SubscribeEvent-annotated functions in this class, like onServerStarting() below.
-        NeoForge.EVENT_BUS.register(this);
-
-        // Register the item to a creative tab
-        modEventBus.addListener(this::addCreative);
-
-        // Register our mod's ModConfigSpec so that FML can create and load the config file for us
-        modContainer.registerConfig(ModConfig.Type.COMMON, Config.SPEC);
+    public RefinedStorageMonitor(IEventBus bus) {
+        bus.addListener(Wire::register);
+        var events = NeoForge.EVENT_BUS;
+        events.addListener((ServerAboutToStartEvent e) -> Monitor.boot(e.getServer()));
+        events.addListener((ServerStoppedEvent e) -> {
+            viewers.clear();
+            liveDisplay=0;
+            Monitor.shutdown();
+        });
+        events.addListener(RefinedStorageMonitor::tick);
+        events.addListener(RefinedStorageMonitor::commands);
     }
 
-    private void commonSetup(final FMLCommonSetupEvent event) {
-        // Some common setup code
-        LOGGER.info("HELLO FROM COMMON SETUP");
-
-        if (Config.logDirtBlock) LOGGER.info("DIRT BLOCK >> {}", BuiltInRegistries.BLOCK.getKey(Blocks.DIRT));
-
-        LOGGER.info(Config.magicNumberIntroduction + Config.magicNumber);
-
-        Config.items.forEach((item) -> LOGGER.info("ITEM >> {}", item.toString()));
+    private static boolean allowed(CommandSourceStack src) {
+        return src.hasPermission(2) || src.getServer().isSingleplayer()
+                && src.getEntity() instanceof ServerPlayer p && src.getServer().isSingleplayerOwner(p.getGameProfile());
     }
 
-    // Add the example block item to the building blocks tab
-    private void addCreative(BuildCreativeModeTabContentsEvent event) {
-        if (event.getTabKey() == CreativeModeTabs.BUILDING_BLOCKS) event.accept(EXAMPLE_BLOCK_ITEM);
-    }
-
-    // You can use SubscribeEvent and let the Event Bus discover methods to call
-    @SubscribeEvent
-    public void onServerStarting(ServerStartingEvent event) {
-        // Do something when the server starts
-        LOGGER.info("HELLO from server starting");
-    }
-
-    // You can use EventBusSubscriber to automatically register all static methods in the class annotated with @SubscribeEvent
-    @EventBusSubscriber(modid = MODID, bus = EventBusSubscriber.Bus.MOD, value = Dist.CLIENT)
-    public static class ClientModEvents {
-        @SubscribeEvent
-        public static void onClientSetup(FMLClientSetupEvent event) {
-            // Some client setup code
-            LOGGER.info("HELLO FROM CLIENT SETUP");
-            LOGGER.info("MINECRAFT NAME >> {}", Minecraft.getInstance().getUser().getName());
+    private static Wire.Frame frame(Snapshot snapshot, boolean open) {
+        byte[] bytes = JSON.toJson(snapshot).getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > Wire.LIMIT) {
+            snapshot = new Snapshot(snapshot.id(),List.of(snapshot.id()),snapshot.running(),snapshot.nodes(),
+                    snapshot.used(),snapshot.capacity(),snapshot.history(),List.of(),List.of(),
+                    List.of("Снимок слишком большой. Используй /rsmonitor export"),List.of());
+            bytes = JSON.toJson(snapshot).getBytes(StandardCharsets.UTF_8);
         }
+        return new Wire.Frame(open, bytes);
+    }
+
+    static void select(ServerPlayer p, int id) {
+        if (id < 0 || !allowed(p.createCommandSourceStack())) viewers.remove(p.getUUID());
+        else viewers.replace(p.getUUID(),id);
+    }
+
+    private static void tick(ServerTickEvent.Post e) {
+        Monitor.tick();
+        if (liveDisplay!=0 && e.getServer().getTickCount()%600==0) {
+            Snapshot snap=Monitor.snapshot(liveDisplay);
+            if (snap.id()==liveDisplay) Reports.write(e.getServer().createCommandSourceStack(),snap,true);
+            else liveDisplay=0;
+        }
+        if (viewers.isEmpty() || e.getServer().getTickCount()%20 != 0) return;
+        Map<Integer,Wire.Frame> cache = new HashMap<>();
+        viewers.entrySet().removeIf(entry -> {
+            var p = e.getServer().getPlayerList().getPlayer(entry.getKey());
+            if (p == null || !allowed(p.createCommandSourceStack())) return true;
+            var frame = cache.computeIfAbsent(entry.getValue(),id -> frame(Monitor.snapshot(id),false));
+            PacketDistributor.sendToPlayer(p,frame);
+            return false;
+        });
+    }
+
+    private static int reply(CommandSourceStack src, String text) {
+        src.sendSuccess(() -> Component.literal(text),false);
+        return 1;
+    }
+
+    private static void commands(RegisterCommandsEvent event) {
+        var root = Commands.literal("rsmonitor").requires(RefinedStorageMonitor::allowed)
+                .executes(ctx -> {
+                    ServerPlayer p = ctx.getSource().getPlayerOrException();
+                    Snapshot s = Monitor.snapshot(0);
+                    viewers.put(p.getUUID(),s.id());
+                    PacketDistributor.sendToPlayer(p,frame(s,true));
+                    return 1;
+                });
+        for (String action : List.of("start","stop","reset","status","export","display")) {
+            var command = Commands.literal(action).executes(ctx -> run(ctx.getSource(),action,0));
+            if (Set.of("status","export","display").contains(action)) {
+                command.then(Commands.argument("id",IntegerArgumentType.integer(1))
+                        .executes(ctx -> run(ctx.getSource(),action,IntegerArgumentType.getInteger(ctx,"id"))));
+            }
+            root.then(command);
+        }
+        root.then(Commands.literal("live")
+                .then(Commands.literal("off").executes(ctx -> {
+                    liveDisplay=0;
+                    return reply(ctx.getSource(),"Обновление SlintDisplay выключено");
+                }))
+                .then(Commands.argument("id",IntegerArgumentType.integer(1)).executes(ctx -> {
+                    int id=IntegerArgumentType.getInteger(ctx,"id");
+                    var snap=Monitor.snapshot(id);
+                    if (snap.id()!=id) return reply(ctx.getSource(),"Сеть недоступна");
+                    liveDisplay=id;
+                    Reports.write(ctx.getSource(),snap,true);
+                    return reply(ctx.getSource(),"SlintDisplay · сеть #"+id+" · каждые 600 тиков");
+                })));
+        event.getDispatcher().register(root);
+    }
+
+    private static int run(CommandSourceStack src, String action, int id) {
+        switch (action) {
+            case "reset" -> { Monitor.reset(); return reply(src,"Статистика всех сетей сброшена"); }
+            case "start","stop" -> {
+                boolean on = action.equals("start");
+                Monitor.enable(on);
+                return reply(src,on ? "Сбор метрик включён" : "Сбор метрик приостановлен");
+            }
+        }
+        var snap = Monitor.snapshot(id);
+        if (id != 0 && snap.id()!=id) {
+            src.sendFailure(Component.literal("Сеть #"+id+" недоступна"));
+            return 0;
+        }
+        if (action.equals("status")) {
+            var s = snap.latest();
+            return reply(src,String.format(Locale.ROOT,
+                    "RS #%d · %s · узлов %d · вход %.1f/с · выход %.1f/с · %.1f TPS · сети %s",
+                    snap.id(),snap.running()?"сбор":"пауза",snap.nodes(),s.rate(s.in()),s.rate(s.out()),s.tps(),snap.networks()));
+        }
+        Reports.write(src,snap,action.equals("display"));
+        return 1;
     }
 }

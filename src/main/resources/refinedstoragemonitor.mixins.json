@@ -4,6 +4,7 @@
   "package": "ru.bytewizard.refinedstoragemonitor.mixin",
   "compatibilityLevel": "JAVA_21",
   "mixins": [
+    "NetworkMixin", "RootMixin", "ExternalMixin", "ImporterMixin", "ExporterMixin"
   ],
   "client": [
   ],
