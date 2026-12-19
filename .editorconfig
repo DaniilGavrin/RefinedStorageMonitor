@@ -1,0 +1,4 @@
+root = true
+
+[*.{java,gradle,properties,toml,json,md}]
+charset = utf-8
